@@ -3,8 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"log"
 	"net/http"
+	"time"
 
 	"github.com/katelinlis/NotificationService/internal/config"
 	"github.com/katelinlis/NotificationService/internal/delivery/kafka"
@@ -17,38 +18,53 @@ import (
 	"github.com/katelinlis/NotificationService/internal/infra/redis"
 	"github.com/katelinlis/NotificationService/internal/processor"
 	"github.com/katelinlis/NotificationService/utils"
-
-	_ "github.com/golang-migrate/migrate/v4/source/file"
 )
 
 func StartApp(ctx context.Context) {
 	// Initialize the notification service
 	cfg := config.Load()
-	//log := logger.New()
 
-	redis := redis.InitRedis(cfg.Redis.Addr)
-	ws := ws.InitWS(redis)
+	// Initialize Redis
+	redisClient := redis.InitRedis(cfg.Redis.Addr)
 
-	push := push.InitPush()
+	// Initialize WebSocket
+	wsHandler := ws.InitWS(redisClient)
 
+	// Initialize Push notifications
+	pushHandler := push.InitPush()
+
+	// Initialize Kafka consumer
 	consumer := kafka.NewConsumer(cfg.Broker)
+
+	// Initialize PostgreSQL
 	postgresDB := postgres.InitPostgres(cfg.Postgres)
 
+	// Initialize processor
 	processor := processor.New(
-		redis,
-		ws,
-		push,
+		redisClient,
+		wsHandler,
+		pushHandler,
 		postgresDB,
 		httpclient.NewUserClient(cfg.UserServiceURL, http.DefaultClient),
 	)
 
+	// Start Kafka consumer
 	go consumer.Subscribe(context.Background(), "message.created", "notification-group", processor.HandleMessageCreated)
-	go ws.Read()
-	go ws.EmitMessages()
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {})
 
-	go http.ListenAndServe("localhost:3000", nil)
-	go HTTPAPI(postgresDB)
+	// Start WebSocket handlers
+	go wsHandler.Read()
+	go wsHandler.EmitMessages()
+
+	// Start HTTP API server
+	go func() {
+		HTTPAPI(postgresDB)
+	}()
+
+	// Health check endpoint
+	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("✅ Notification Service is running"))
+	})
 
 	<-ctx.Done()
 }
@@ -56,25 +72,29 @@ func StartApp(ctx context.Context) {
 func HTTPAPI(db repository.Store) {
 	mux := http.NewServeMux()
 
-	// Группа /api/public/
-	publicMux := http.NewServeMux()
-	publicMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("Pong"))
+	// Health endpoint
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("Pong"))
 	})
 
-	publicMux.HandleFunc("GET /api/v1/notifications", func(w http.ResponseWriter, r *http.Request) {
+	// Notifications endpoint
+	mux.HandleFunc("/api/v1/notifications", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
 		claims, err := utils.AuthCheck(*r, w)
 		if err != nil {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 
 		notif, err := db.Notification().FindByUserID(context.Background(), int(claims.ClientID))
 		if err != nil {
-			println(fmt.Sprint("error get FindByUserID from db", err.Error()))
-			w.Write([]byte("Internal Server Error"))
-			w.WriteHeader(http.StatusUnprocessableEntity)
-
+			log.Printf("❌ Error getting notifications: %v", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
 
@@ -83,23 +103,24 @@ func HTTPAPI(db repository.Store) {
 			HasNextPage bool                        `json:"hasNextPage"`
 		}
 
-		bytes, err := json.Marshal(Output{
+		response := Output{
 			Data: notif,
-		})
-		if err != nil {
-			println(fmt.Sprint("error marshal  FindByUserID", err.Error()))
-			w.Write([]byte("Internal Server Error"))
-			w.WriteHeader(http.StatusInternalServerError)
-
-			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(bytes)
-		w.WriteHeader(http.StatusOK)
 
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(response)
 	})
 
-	mux.Handle("/api/v1/notifications", http.StripPrefix("/api/v1/notifications/", publicMux))
+	// Start server
+	server := &http.Server{
+		Addr:         ":3000",
+		Handler:      mux,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
 
-	http.ListenAndServe(":3000", publicMux)
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("❌ HTTP server error: %v", err)
+	}
 }
